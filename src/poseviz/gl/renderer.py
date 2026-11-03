@@ -114,6 +114,8 @@ class PoseVizGLSide:
         self.camera_view_padding = camera_view_padding
         self.body_model_faces = body_model_faces
         self.i_pred_frame = 0
+        # A scene update was handled, and its frame goes to the output video once rendered
+        self._capture_after_render = False
         self.camera_trajectory = []
         self.camera_trajectory_path = None
 
@@ -294,11 +296,7 @@ class PoseVizGLSide:
             should_quit = self._handle_message_safely(msg)
             t1 = time.perf_counter()
 
-            # Render
-            try:
-                self.render()
-            except Exception:
-                logger.exception("Error while rendering.")
+            self._render_frame()
             t2 = time.perf_counter()
             glfw.swap_buffers(self.window)
             t3 = time.perf_counter()
@@ -487,10 +485,19 @@ class PoseVizGLSide:
                 msg = self.q_messages.get()
 
             should_quit = self._handle_message_safely(msg)
-            try:
-                self.render()
-            except Exception:
-                logger.exception("Error while rendering.")
+            self._render_frame()
+
+    def _render_frame(self):
+        """Render the current scene, and write it to the output video if a scene
+        update asked for that (capturing before rendering would record the
+        previous scene)."""
+        try:
+            self.render()
+        except Exception:
+            logger.exception("Error while rendering.")
+        if self._capture_after_render:
+            self._capture_after_render = False
+            self.capture_frame()
 
     def _newest_scene(self, msg):
         """Skip scene updates that a newer one, already queued, supersedes.
@@ -659,7 +666,7 @@ class PoseVizGLSide:
             self.update_visu(msg.view_infos)
             self.update_view_camera(msg.viz_camera, msg.viz_imshape)
             self._record_camera_trajectory()
-            self.capture_frame()
+            self._capture_after_render = True
 
             if self.step_one_by_one:
                 self.step_one_by_one = False

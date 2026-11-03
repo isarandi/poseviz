@@ -22,7 +22,7 @@ import poseviz.draw2d
 import poseviz.view_info
 import simplepyutils as spu
 from poseviz import messages
-from poseviz.errors import VisualizerError
+from poseviz.errors import VisualizerError, WindowClosed
 from poseviz.shared_ring_buffer import SharedRingBuffer
 
 logger = logging.getLogger(__name__)
@@ -88,6 +88,7 @@ class PoseViz(AbstractContextManager):
         gpu_frames=False,
         egl_device_index=None,
         latest_only=False,
+        on_close=None,
     ):
         """The main class that creates a visualizer process, and provides an interface to update
         the visualization state.
@@ -103,6 +104,14 @@ class PoseViz(AbstractContextManager):
         (and escalate to an error only if they persist while a sequence output is
         active). If no output is requested, visualization stays best-effort and nothing
         raises except a failure of the visualizer process itself.
+
+        Closing the window (close button or ESC): by default, inside a ``with`` block,
+        the next API call raises ``poseviz.WindowClosed`` and the block ends; the
+        program continues after it, and the buffered updates and the output video are
+        finalized as usual. Without a ``with`` block, closing only hides the window, and
+        the visualizer keeps consuming updates (and writing the output video, if any);
+        ``window_closed`` tells the producer that it happened. ``on_close`` overrides
+        this default.
 
         Args:
             joint_names (iterable of strings): Names of the human body joints that will be
@@ -229,7 +238,16 @@ class PoseViz(AbstractContextManager):
                 as it arrives instead of at the next ``viz_fps`` tick. Skipped updates
                 are also missing from the output video. Combine with a small
                 ``queue_size``, so that updates cannot pile up before the visualizer.
+            on_close (str or None): What closing the window means for the producer.
+                ``"exit"``: API calls raise ``poseviz.WindowClosed`` (a BaseException),
+                which ends the ``with`` block of this PoseViz without an error.
+                ``"hide"``: the window disappears, everything else continues.
+                None (default): ``"exit"`` inside a ``with`` block, ``"hide"`` otherwise.
+                Use ``"hide"`` in a ``with`` block when, e.g., a batch job must finish
+                its output even if the user stops watching.
         """
+        if on_close not in (None, "exit", "hide"):
+            raise ValueError(f"on_close must be None, 'exit' or 'hide', not {on_close!r}")
 
         if headless is None:
             # DISPLAY/WAYLAND_DISPLAY only mean something on Linux; macOS and Windows
@@ -248,6 +266,10 @@ class PoseViz(AbstractContextManager):
         # Out-of-band resume signal: a Resume message would queue up behind
         # buffered UpdateScene messages that a paused renderer will not consume.
         self.resume_value = _mp_ctx.Value("i", 0)
+        # Set by the visualizer when the user closes the window.
+        self.window_closed_value = _mp_ctx.Value("i", 0)
+        self._on_close = on_close
+        self._in_context = False
 
         # Fault/report channel from the visualizer process: Fault messages are
         # raised as VisualizerError at the next API call, SequenceReports are
@@ -346,6 +368,7 @@ class PoseViz(AbstractContextManager):
                 self.resume_value,
                 egl_device_index,
                 latest_only,
+                self.window_closed_value,
             ),
             daemon=True,
         )
@@ -362,6 +385,17 @@ class PoseViz(AbstractContextManager):
 
         if out_video_path is not None:
             self.new_sequence_output(out_video_path, out_fps, audio_source_path=audio_path)
+
+    @property
+    def window_closed(self) -> bool:
+        """Whether the user has closed the visualizer window (close button or ESC)."""
+        return bool(self.window_closed_value.value)
+
+    def __enter__(self):
+        """Context manager protocol. Inside the block, closing the window ends the block
+        (unless ``on_close="hide"``)."""
+        self._in_context = True
+        return self
 
     def update(
         self,
@@ -679,10 +713,13 @@ class PoseViz(AbstractContextManager):
                 continue
 
     def _check_faults(self):
-        """Raise a VisualizerError if the visualizer has reported a failure.
+        """Raise a VisualizerError if the visualizer has reported a failure, or
+        WindowClosed if the window was closed and that should end the visualization.
 
         Each fault is raised exactly once; sequence reports are only collected.
         """
+        if self.window_closed and self._on_close_mode() == "exit":
+            raise WindowClosed(self)
         self._drain_fault_queue()
         if self._pending_faults:
             raise _fault_to_error(self._pending_faults.pop(0))
@@ -701,9 +738,22 @@ class PoseViz(AbstractContextManager):
             else:
                 self._pending_faults.append(item)
 
-    def __exit__(self, _exc_type, _exc_val, _exc_tb):
-        """Context manager protocol."""
-        self.close(raise_on_error=_exc_type is None)
+    def _on_close_mode(self):
+        if self._on_close is not None:
+            return self._on_close
+        return "exit" if self._in_context else "hide"
+
+    def __exit__(self, _exc_type, exc_val, _exc_tb):
+        """Context manager protocol.
+
+        Suppresses the WindowClosed of this PoseViz (not that of another one), so that
+        the program continues after the block. A window close is a normal end, so
+        pending errors (e.g. a failed video output) are still raised then.
+        """
+        self._in_context = False
+        own_window_closed = isinstance(exc_val, WindowClosed) and exc_val.viz is self
+        self.close(raise_on_error=_exc_type is None or own_window_closed)
+        return own_window_closed
 
 
 class _ImmediateResult:

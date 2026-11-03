@@ -70,6 +70,7 @@ class PoseVizGLSide:
         resume_flag=None,
         egl_device_index=None,
         latest_only=False,
+        window_closed_flag=None,
     ):
         self.q_messages = q_messages
         self.latest_only = latest_only
@@ -98,6 +99,7 @@ class PoseVizGLSide:
         self.step_one_by_one = False
         self.paused = paused
         self.resume_flag = resume_flag
+        self.window_closed_flag = window_closed_flag
         self.current_viewinfos = None
         self.high_quality = high_quality
         self.draw_2d_pose = draw_2d_pose
@@ -346,9 +348,15 @@ class PoseVizGLSide:
             # arrived. Keep processing messages off-screen so that the producer
             # process is not blocked forever and video output stays intact.
             logger.info("Window closed; continuing to process updates off-screen.")
+            if self.window_closed_flag is not None:
+                self.window_closed_flag.value = 1
             glfw.hide_window(self.window)
+            # On Wayland, the hide requests are only buffered until the next event
+            # dispatch; without it, the window would stay on screen, frozen.
+            glfw.poll_events()
             if pending_msg is not None:
                 should_quit = self._handle_message_safely(pending_msg)
+                self._render_frame()
             if not should_quit:
                 self._message_pump()
 
@@ -460,12 +468,22 @@ class PoseVizGLSide:
         Used for headless operation and after the interactive window is closed.
         Honors pause: scene updates are held back (at most one buffered) while
         control messages are still processed.
+
+        With a (hidden) window, the window system events are still dispatched:
+        a client that stops reading them never answers the compositor's pings,
+        so e.g. GNOME marks it as not responding, and on Wayland its pending
+        requests are never sent. Rendering is then skipped while no output
+        video is being written, since nobody can see it.
         """
         import time
 
+        # Wake up regularly to dispatch window events, or block if there is no window
+        get_timeout = 0.05 if self.window is not None else None
         pending_msg = None
         should_quit = False
         while not should_quit:
+            if self.window is not None:
+                glfw.poll_events()
             if self.paused:
                 self._check_resume_flag()
                 if pending_msg is None:
@@ -482,9 +500,15 @@ class PoseVizGLSide:
                 msg = pending_msg
                 pending_msg = None
             else:
-                msg = self.q_messages.get()
+                try:
+                    msg = self.q_messages.get(timeout=get_timeout)
+                except queue.Empty:
+                    continue
 
             should_quit = self._handle_message_safely(msg)
+            if self.window is not None and not self.video_writer.accepts_new_frames:
+                self._capture_after_render = False
+                continue
             self._render_frame()
 
     def _render_frame(self):

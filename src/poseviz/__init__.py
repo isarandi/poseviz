@@ -2,7 +2,7 @@
 
 from poseviz.poseviz import PoseViz
 from poseviz.view_info import ViewInfo
-from poseviz.errors import VisualizerError
+from poseviz.errors import VisualizerError, WindowClosed
 from poseviz.messages import SequenceReport
 from poseviz.scenefile import SceneReader, SceneWriter
 
@@ -15,6 +15,7 @@ __all__ = [
     "PoseViz",
     "ViewInfo",
     "VisualizerError",
+    "WindowClosed",
     "SequenceReport",
     "SceneReader",
     "SceneWriter",

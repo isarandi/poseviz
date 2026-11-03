@@ -47,6 +47,19 @@ visualization stays best-effort and never interrupts your loop.
 `close()` returns a list of `poseviz.SequenceReport` objects, one per output sequence,
 with the video path and the number of frames written.
 
+## Closing the Window
+
+When the user closes the window (close button or ESC) inside a `with poseviz.PoseViz(...)`
+block, the next API call raises `poseviz.WindowClosed`, which ends the block without an
+error: the program continues after the block, and the buffered updates and the output
+video are finalized as usual. `WindowClosed` derives from `BaseException`, so
+`except Exception` in the loop does not catch it.
+
+Without a `with` block, closing only hides the window; the visualizer keeps consuming
+updates (and writing the output video, if any), and `viz.window_closed` becomes true. Pass
+`on_close="hide"` or `on_close="exit"` to choose the behavior explicitly, e.g.
+`on_close="hide"` for a batch job that must finish even if nobody watches.
+
 ## Headless and GPU Notes
 
 - `headless=True` (or auto-detection when `DISPLAY`/`WAYLAND_DISPLAY` are unset) uses a
